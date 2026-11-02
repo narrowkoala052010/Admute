@@ -295,12 +295,18 @@ body{
 .mic-off .s-label{color:var(--t2);}
 
 .s-ad-name{
-  font-size:26px;
+  font-size:30px;
   font-weight:800;
   line-height:1.1;
   letter-spacing:-.01em;
   color:var(--t0);
-  margin-bottom:10px;
+  margin-bottom:4px;
+}
+/* The recording number — the one way an ad is addressed.
+   Electric blue here matches the #ID badge on every card. */
+.s-ad-name .num{
+  color:var(--electric-blue);
+  text-shadow:0 0 14px rgba(4,217,255,.35);
 }
 
 .s-sub{
@@ -591,18 +597,19 @@ body{
   transition:width .6s ease;
 }
 
+/* Signal quality is a colour, not a number.  Grey until a test is run. */
 .snr-val{
-  font-family:var(--font-m);
-  font-size:11px;
-  font-weight:700;
+  width:40px;
+  height:10px;
+  border-radius:2px;
   flex-shrink:0;
-  min-width:50px;
-  text-align:right;
+  background:var(--ink3);
+  transition:background .3s;
 }
 
-.snr-pass .snr-bar-fill,.snr-pass .snr-val{background:var(--lime);color:var(--lime);}
-.snr-warn .snr-bar-fill,.snr-warn .snr-val{background:var(--amber);color:var(--amber);}
-.snr-fail .snr-bar-fill,.snr-fail .snr-val{background:var(--red);color:var(--red);}
+.snr-pass .snr-bar-fill,.snr-pass .snr-val{background:var(--lime);}
+.snr-warn .snr-bar-fill,.snr-warn .snr-val{background:var(--amber);}
+.snr-fail .snr-bar-fill,.snr-fail .snr-val{background:var(--red);}
 
 /* ── BENTO GRID (Stats) ─────────────────────────────────────── */
 .bento{
@@ -1455,6 +1462,48 @@ input[type=range]{
   box-shadow: 0 0 10px rgba(4, 217, 255, 0.1);
 }
 
+/* ── THE RECORDING NUMBER IN LISTS ──────────────────────────── */
+.ad-id{
+  font-family:var(--font-m);
+  font-size:11px;
+  font-weight:700;
+  color:var(--electric-blue);
+  margin-right:7px;
+}
+/* The ad's own name on a recording card, clear of the #ID badge */
+.rec-name{
+  font-size:15px;
+  font-weight:700;
+  letter-spacing:.02em;
+  color:var(--t0);
+  margin:1px 0 4px;
+  padding-right:40px;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+
+/* Alpine replaces the whole style attribute when :style is a string,
+   which wiped these static sizes — the cause of the giant chevron.
+   Keeping them in classes makes them immune. */
+.rec-chevron{
+  width:14px;height:14px;
+  color:var(--t2);
+  flex-shrink:0;
+  transition:transform .2s;
+}
+.rec-chevron.open{transform:rotate(180deg);}
+.dimmed{opacity:.4;}
+.in-vault{
+  text-align:center;
+  padding:6px 0;
+  font-size:11px;
+  font-weight:700;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:var(--lime);
+}
+
 </style>
 </head>
 <body x-data="admute()" x-init="init()" x-cloak>
@@ -1567,9 +1616,17 @@ input[type=range]{
         </div>
 
         <div x-show="isMuted">
-          <div class="s-ad-name" x-text="currentAdName || 'Ad detected'"></div>
-          <div class="cdown-wrap">
-            <span class="cdown-val mono" x-text="muteCountdown > 0 ? muteCountdown + 's' : '—'"></span>
+          <div class="s-ad-name">
+            <template x-if="currentRecId">
+              <span>Ad <span class="num" x-text="'#' + currentRecId"></span> detected</span>
+            </template>
+            <template x-if="!currentRecId">
+              <span x-text="heroTitle"></span>
+            </template>
+          </div>
+          <div class="s-sub" x-show="heroSub" x-text="heroSub"></div>
+          <div class="cdown-wrap" x-show="hasCountdown">
+            <span class="cdown-val mono" x-text="muteCountdown > 0 ? muteCountdown + 's left' : 'unmuting…'"></span>
             <div class="cdown-bar">
               <div class="cdown-fill" :style="`width:${countdownPct}%`"></div>
             </div>
@@ -1616,7 +1673,7 @@ input[type=range]{
         </div>
 
         <div class="ctrl-tile" style="position:relative;"
-             :style="!micActive ? 'opacity:.4' : ''">
+             :class="micActive ? '' : 'dimmed'">
           <div class="mic-label" style="gap:6px;">
             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:18px;height:18px;">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"/>
@@ -1641,7 +1698,7 @@ input[type=range]{
         <div class="snr-bar-bg">
           <div class="snr-bar-fill" :style="`width:${snrDb ? Math.min(snrDb/60*100,100) : 0}%`"></div>
         </div>
-        <span class="snr-val" x-text="snrDb ? snrDb.toFixed(0) + ' dB' : '—'"></span>
+        <span class="snr-val" role="img" :aria-label="'Signal: ' + snrWord" :title="snrWord"></span>
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:12px;height:12px;color:var(--t2);flex-shrink:0;">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/>
         </svg>
@@ -1679,9 +1736,11 @@ input[type=range]{
           </div>
 
           <div class="review-body">
+            <div class="rec-name" x-show="rec.notes && rec.notes.trim()" x-text="rec.notes"></div>
             <div style="font-family: var(--font-m); font-size: 11px; color: var(--t1); margin-bottom: 10px;">
-               <span style="color: var(--lime);" x-text="formatDur(rec.duration_seconds)"></span> | 
+               <span style="color: var(--lime);" x-text="formatDur(rec.duration_seconds)"></span> |
                <span x-text="rec.streaming_service && rec.streaming_service !== 'Unknown' ? rec.streaming_service : 'Unknown Source'"></span>
+               <span x-show="rec.category && rec.category !== 'Uncategorized'" x-text="' | ' + rec.category"></span>
             </div>
             
             <audio controls :src="apiUrl('/api/recordings/'+rec.id+'/audio')" style="margin-top:0;margin-bottom:14px;height:36px;width:100%;"></audio>
@@ -1712,6 +1771,7 @@ input[type=range]{
           <div class="rec-header" @click="toggleRec(rec.id)">
             <canvas class="rec-waveform" :id="'wv-'+rec.id" width="136" height="68"></canvas>
             <div class="rec-info">
+              <div class="rec-name" x-show="rec.notes && rec.notes.trim()" x-text="rec.notes"></div>
               <div class="rec-pills">
                 <span :class="'pill pill-' + rec.status"
                       x-text="rec.status === 'pending_review' ? 'Pending' : rec.status === 'ingested' ? 'Ingested' : 'Rejected'"></span>
@@ -1724,9 +1784,8 @@ input[type=range]{
               <div style="font-family:var(--font-m);font-size:9px;color:var(--t2);margin-top:2px;"
                    x-text="rec.streaming_service && rec.streaming_service !== 'Unknown' ? rec.streaming_service : ''"></div>
             </div>
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                 style="width:14px;height:14px;color:var(--t2);flex-shrink:0;transition:transform .2s;"
-                 :style="expandedRec === rec.id ? 'transform:rotate(180deg)' : ''">
+            <svg class="rec-chevron" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                 :class="expandedRec === rec.id ? 'open' : ''">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/>
             </svg>
           </div>
@@ -1780,11 +1839,8 @@ input[type=range]{
               <p class="ingest-hint">System will check for variants before activating.</p>
             </div>
 
-            <div x-show="rec.status === 'ingested'"
-                 style="text-align:center;padding:6px 0;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;"
-                 :style="`color:var(--lime)`">
-              ✓ In vault — detecting
-            </div>
+            <div x-show="rec.status === 'ingested'" class="in-vault"
+                 x-text="'✓ In vault as Ad #' + rec.id + ' — detecting'"></div>
 
             <div class="divider"></div>
 
@@ -1844,7 +1900,7 @@ input[type=range]{
           <template x-for="(ad, i) in stats?.top_muted_ads || []" :key="i">
             <div class="top-ad-row">
               <span class="top-ad-rank" x-text="i + 1"></span>
-              <div class="top-ad-name" x-text="formatAdTitle(ad)"></div>
+              <div class="top-ad-name"><span class="ad-id" x-show="ad.rec_id" x-text="'#' + ad.rec_id"></span><span x-text="formatAdTitle(ad)"></span></div>
               <div class="top-ad-bar-wrap">
                 <div class="top-ad-bar-bg">
                   <div class="top-ad-bar-fill"
@@ -1869,7 +1925,7 @@ input[type=range]{
               </div>
               <div style="text-align:right;">
                 <div style="font-family:var(--font-m);font-size:12px;"
-                     :style="`color:${s.classification==='pass'?'var(--lime)':s.classification==='warn'?'var(--amber)':'var(--red)'}`"
+                     :style="{color: s.classification==='pass' ? 'var(--lime)' : s.classification==='warn' ? 'var(--amber)' : 'var(--red)'}"
                      x-text="s.snr_db.toFixed(0) + ' dB'"></div>
                 <div style="font-family:var(--font-m);font-size:9px;color:var(--t2);" x-text="relTime(s.measured_at)"></div>
               </div>
@@ -1884,7 +1940,7 @@ input[type=range]{
           <template x-for="(e, i) in muteLog" :key="e.id">
             <div class="log-row" :class="e.was_false_positive ? 'fp-row' : ''">
               <div class="log-ad">
-                <div class="log-ad-name" x-text="formatAdTitle(e)"></div>
+                <div class="log-ad-name"><span class="ad-id" x-show="e.rec_id" x-text="'#' + e.rec_id"></span><span x-text="formatAdTitle(e)"></span></div>
                 <div class="log-meta">
                   <span x-text="e.mute_method?.toUpperCase()"></span>
                   <span x-show="e.confidence_score"> · <span x-text="e.confidence_score"></span></span>
@@ -2188,6 +2244,9 @@ function admute(){
     isMuted:false,
     currentAdName:null,
     currentAdId:null,
+    currentRecId:null,       // "#66" — the one way an ad is addressed
+    currentCategory:null,
+    currentService:null,
     micActive:true,
     muteBackend:'ir',
     vaultSize:0,
@@ -2198,6 +2257,7 @@ function admute(){
     muteDuration:0,
     muteCountdown:0,
     countdownPct:100,
+    hasCountdown:false,      // false for a manual mute — no scheduled end
     _cTimer:null,
 
     view:'control',
@@ -2245,6 +2305,23 @@ function admute(){
     get standardRecordings() {
         // Show in Recordings tab if active, OR if it's brand new and hasn't been sniffed yet
         return this.recordings.filter(r => r.status !== 'pending_review' || !r.pending_link_ad_id);
+    },
+
+    /* Headline when muted. The normal case ("Ad #66 detected") is rendered
+       in the markup so the number can be coloured; this covers the rest:
+       a manual mute, or an ad whose recording has been deleted. */
+    get heroTitle() {
+      if (!this.currentAdId) return 'Muted by hand';
+      return this.currentAdName || 'Ad detected';
+    },
+    get heroSub() {
+      if (!this.currentAdId) return 'Tap Unmute when you are done';
+      const cat = this.currentCategory && this.currentCategory !== 'Uncategorized' ? this.currentCategory : null;
+      const svc = this.currentService && this.currentService !== 'Unknown' ? this.currentService : null;
+      return [cat, svc].filter(Boolean).join(' · ');
+    },
+    get snrWord() {
+      return {pass:'Good', warn:'Fair', fail:'Poor'}[this.snrClass] || 'Not tested yet';
     },
 
     /* ── Init ── */
@@ -2323,13 +2400,26 @@ function admute(){
         this.isMuted=s.is_muted;
         this.currentAdName=s.current_ad_name;
         this.currentAdId=s.current_ad_id;
+        this.currentRecId=s.current_rec_id ?? null;
+        this.currentCategory=s.current_category ?? null;
+        this.currentService=s.current_service ?? null;
         this.micActive=s.mic_active;
         this.muteBackend=s.mute_backend;
         this.vaultSize=s.vault_size;
         this.uptime=s.uptime;
         if(s.snr_db!==null){this.snrDb=s.snr_db;this.snrClass=s.snr_class;}
-        if(s.is_muted&&s.current_ad_id){if(!this._cTimer)this._startCdown();}
-        else{this._stopCdown();this.muteCountdown=0;this.countdownPct=100;}
+        // The daemon is the clock: every poll re-syncs the countdown, so it
+        // stays right even if the phone slept or a poll was missed.
+        if(s.is_muted && s.seconds_remaining !== null && s.seconds_remaining !== undefined){
+          this.hasCountdown=true;
+          this.muteCountdown=s.seconds_remaining;
+          this.muteDuration=s.mute_total_seconds||s.seconds_remaining||1;
+          this.countdownPct=(this.muteCountdown/Math.max(this.muteDuration,1))*100;
+          if(!this._cTimer)this._startCdown();
+        }else{
+          this.hasCountdown=false;
+          this._stopCdown();this.muteCountdown=0;this.countdownPct=100;
+        }
       }catch(e){this.isOnline=false;}
     },
 
@@ -2355,7 +2445,7 @@ function admute(){
       try{
         const r=await this.api('POST','/api/mute/false-positive');
         if(r.ok){
-          this.toast(`"${r.ad_name||'Ad'}" exiled from vault — unmuted`,'info');
+          this.toast(`${r.ad_name||'That ad'} removed from the vault — unmuted`,'info');
           await this.pollStatus();
         }
       }catch(e){this.toast('False positive command failed','error');}
@@ -2451,11 +2541,11 @@ function admute(){
       try{
         const r=await this.api('POST',`/api/recordings/${rec.id}/ingest`);
         if(r.ok){
-          if(r.status === 'pending_review'){
-             this.toast('Variant link detected — moved to Review tab', 'info');
-          } else {
-             this.toast(`Added to vault — ${r.hash_count} hashes · ${r.duration}s`,'success');
-             this.vaultSize++;
+          this.vaultSize++;
+          if(r.suggested_parent){
+            this.toast(`Saved as Ad #${r.rec_id} — looks like Ad #${r.suggested_parent}, check Review`,'info');
+          }else{
+            this.toast(`Saved as Ad #${r.rec_id} — ${r.hash_count} hashes · ${r.duration}s`,'success');
           }
           this.loadRecordings();
         }else this.toast(r.error||'Ingest failed','error');
@@ -2575,19 +2665,23 @@ function admute(){
       setTimeout(()=>{this.toasts=this.toasts.filter(t=>t.id!==id);},3500);
     },
 
-    /* ── Brand-Killer Formatter ── */
+    /* ── What to show next to the #ID in a list ──
+       The #ID is the address; this is the description beside it.
+       Your own note wins, then category/service, then nothing at all —
+       "#66" on its own is already unambiguous. */
     formatAdTitle(ad) {
-      if (ad.notes && ad.notes.trim() !== '') return ad.notes;
-      
+      if (ad.notes && ad.notes.trim() !== '') return ad.notes.trim();
+
       const cat = ad.category && ad.category !== 'Uncategorized' ? ad.category : null;
       const svc = ad.streaming_service && ad.streaming_service !== 'Unknown' ? ad.streaming_service : null;
-      const id = ad.ad_id || ad.id || ad.name?.replace(/\D/g, '') || ad.ad_name?.replace(/\D/g, '') || '???';
 
-      if (cat && svc) return `${cat} Ad on ${svc}`;
-      if (cat) return `${cat} Ad`;
-      if (svc) return `Commercial on ${svc}`;
+      if (cat && svc) return `${cat} · ${svc}`;
+      if (cat) return cat;
+      if (svc) return svc;
 
-      return `Silenced Target #${id}`;
+      // No recording left to point at — fall back to the stored name
+      if (!ad.rec_id) return ad.ad_name || ad.name || 'Removed ad';
+      return '';
     },
 
     /* ── Formatters ── */
@@ -2619,8 +2713,8 @@ function admute(){
     formatMinHuman(m){
       if(!m||m===0)return'';
       const h=Math.floor(m/60),min=Math.round(m%60);
-      if(h===0)return`${min} minutes of ads muted`;
-      return`${h}h ${min>0?min+'m ':''} of ads back`;
+      if(h===0)return`${min} ${min===1?'minute':'minutes'} of ads muted`;
+      return`${h}h ${min>0?min+'m ':''}of ads muted`;
     },
   };
 }

@@ -223,6 +223,25 @@ async def _cmd_audio(command: dict) -> dict:
     return await loop.run_in_executor(None, _zmq_send, AUDIO_CTRL, command)
 
 
+# ── HOW AN AD IS ADDRESSED ────────────────────────────────────────────────────
+# One identifier, everywhere: the recording number.  It is the id of the
+# recording the ad was made from — the same "#66" shown in the Recordings
+# tab and the Workbench.  Ads are named "Ad #66" at ingest, so the terminal
+# log and the mute log already say it; these helpers hand the same number
+# to the web UI so it can show "#66" as a tag rather than parsing names.
+#
+# rec_id is NULL only when the source recording has been deleted; the UI
+# then falls back to the stored name.
+
+# Use inside a SELECT where `a` is the joined ads row.
+_REC_ID = "(SELECT MIN(r.id) FROM recordings r WHERE r.ad_id = a.id) AS rec_id"
+
+
+def ad_display_name(recording_id: int) -> str:
+    """The name every part of AdMute shows for an ad."""
+    return f"Ad #{recording_id}"
+
+
 # ── FINGERPRINT INGESTION ─────────────────────────────────────────────────────
 
 def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
@@ -324,7 +343,9 @@ def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
     try:
         with get_conn() as conn:
             svc  = row["streaming_service"] or "Unknown"
-            name = f"{svc} Ad {str(int(time.time()))[-4:]}"
+            # Named by its recording number — the one identifier used by the
+            # Control screen, Recordings, Workbench, stats and the logs.
+            name = ad_display_name(recording_id)
 
             conn.execute(
                 """INSERT INTO ads
@@ -355,7 +376,15 @@ def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
             best_parent_id or "none",
             extra=_extra(PROC)
         )
-        return {"ok": True, "ad_id": ad_id, "suggested_parent": best_parent_id}
+        return {
+            "ok":               True,
+            "ad_id":            ad_id,
+            "rec_id":           recording_id,
+            "name":             name,
+            "hash_count":       len(all_hashes),
+            "duration":         round(duration, 1),
+            "suggested_parent": best_parent_id,
+        }
 
     except sqlite3.Error as e:
         return {"ok": False, "error": f"DB error: {e}"}
@@ -377,15 +406,43 @@ async def get_status(request: web.Request) -> web.Response:
     last_class  = state_get("last_snr_class")
     backend     = state_get("mute_backend", "cec")
 
+    current_ad_id = mute_status.get("current_ad_id")
+    rec_id = category = service = None
+
     with get_conn() as conn:
         vault_size = conn.execute(
             "SELECT COUNT(*) FROM ads WHERE is_active=1"
         ).fetchone()[0]
 
+        if current_ad_id is not None:
+            row = conn.execute(
+                f"""SELECT {_REC_ID},
+                           a.category, a.streaming_service
+                    FROM   ads a
+                    WHERE  a.id = ?""",
+                (current_ad_id,)
+            ).fetchone()
+            if row:
+                rec_id   = row["rec_id"]
+                category = row["category"]
+                service  = row["streaming_service"]
+
+    # How long the mute has left to run, so the countdown bar can move.
+    unmute_at = mute_status.get("unmute_at")
+    seconds_remaining = (
+        max(0, round(unmute_at - time.time())) if unmute_at else None
+    )
+
     return web.json_response({
         "is_muted":        mute_status.get("is_muted",        False),
         "current_ad_name": mute_status.get("current_ad_name"),
-        "current_ad_id":   mute_status.get("current_ad_id"),
+        "current_ad_id":   current_ad_id,
+        # The one identifier — "#66" — plus what little else is known
+        "current_rec_id":   rec_id,
+        "current_category": category,
+        "current_service":  service,
+        "seconds_remaining": seconds_remaining,
+        "mute_total_seconds": mute_status.get("mute_total_seconds"),
         "mic_active":      mic_active,
         "mute_backend":    backend,
         "vault_size":      vault_size,
@@ -832,23 +889,30 @@ async def stats_summary(request: web.Request) -> web.Response:
         vault_size = conn.execute(
             "SELECT COUNT(*) FROM ads WHERE is_active=1"
         ).fetchone()[0]
+        # Grouped by ad, not by name — renaming an ad no longer splits it
+        # into two rows.  Ads whose source recording was purged (ad_id NULL)
+        # still group by the name stored at mute time.
         top_ads = conn.execute(
-            """SELECT m.ad_id,
-                      m.ad_name_snapshot,
-                      COUNT(*)          AS cnt,
-                      a.category,
-                      a.streaming_service,
-                      (SELECT notes FROM recordings
-                       WHERE ad_id = a.id LIMIT 1) AS notes
-               FROM   mute_log m
-               LEFT JOIN ads a ON m.ad_id = a.id
-               WHERE  m.muted_at >= date('now','start of month')
-                 AND  m.was_false_positive = 0
-                 AND  m.ad_name_snapshot IS NOT NULL
-               GROUP BY m.ad_name_snapshot, m.ad_id,
-                        a.category, a.streaming_service
-               ORDER BY cnt DESC
-               LIMIT 5"""
+            f"""SELECT t.ad_id, t.ad_name_snapshot, t.cnt,
+                       {_REC_ID},
+                       a.category, a.streaming_service,
+                       (SELECT notes FROM recordings
+                        WHERE ad_id = a.id AND notes IS NOT NULL
+                        LIMIT 1) AS notes
+                FROM (
+                    SELECT   m.ad_id,
+                             MAX(m.ad_name_snapshot) AS ad_name_snapshot,
+                             COUNT(*)                AS cnt
+                    FROM     mute_log m
+                    WHERE    m.muted_at >= date('now','start of month')
+                      AND    m.was_false_positive = 0
+                      AND    m.ad_name_snapshot IS NOT NULL
+                    GROUP BY COALESCE(CAST(m.ad_id AS TEXT),
+                                      'name:' || m.ad_name_snapshot)
+                ) t
+                LEFT JOIN ads a ON a.id = t.ad_id
+                ORDER BY t.cnt DESC
+                LIMIT 5"""
         ).fetchall()
 
     return web.json_response({
@@ -858,6 +922,7 @@ async def stats_summary(request: web.Request) -> web.Response:
         "vault_size":               vault_size,
         "top_muted_ads": [{
             "id":                r["ad_id"],
+            "rec_id":            r["rec_id"],
             "name":              r["ad_name_snapshot"],
             "category":          r["category"],
             "streaming_service": r["streaming_service"],
@@ -872,23 +937,25 @@ async def stats_mute_log(request: web.Request) -> web.Response:
     limit   = int(request.rel_url.query.get("limit", 20))
     fp_only = request.rel_url.query.get("fp_only", "false") == "true"
     offset  = (page - 1) * limit
-    where   = "WHERE was_false_positive=1" if fp_only else ""
+    where   = "WHERE m.was_false_positive = 1" if fp_only else ""
 
     with get_conn() as conn:
         total = conn.execute(
-            f"SELECT COUNT(*) FROM mute_log {where}"
+            f"SELECT COUNT(*) FROM mute_log m {where}"
         ).fetchone()[0]
         rows = conn.execute(
             f"""SELECT m.id, m.ad_id, m.ad_name_snapshot, m.muted_at,
                        m.unmuted_at, m.duration_actual, m.mute_method,
                        m.confidence_score, m.was_false_positive,
+                       {_REC_ID},
                        a.category, a.streaming_service,
                        (SELECT notes FROM recordings
-                        WHERE ad_id = a.id LIMIT 1) AS notes
+                        WHERE ad_id = a.id AND notes IS NOT NULL
+                        LIMIT 1) AS notes
                 FROM   mute_log m
                 LEFT JOIN ads a ON m.ad_id = a.id
                 {where}
-                ORDER BY m.muted_at DESC
+                ORDER BY m.muted_at DESC, m.id DESC
                 LIMIT ? OFFSET ?""",
             (limit, offset)
         ).fetchall()
@@ -900,6 +967,7 @@ async def stats_mute_log(request: web.Request) -> web.Response:
         "items": [{
             "id":               r["id"],
             "ad_id":            r["ad_id"],
+            "rec_id":           r["rec_id"],
             "ad_name":          r["ad_name_snapshot"],
             "category":         r["category"],
             "streaming_service":r["streaming_service"],

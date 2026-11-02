@@ -227,6 +227,13 @@ class MuteController:
         self._unmute_timer: Optional[threading.Timer] = None
         self._last_match_ts    = 0.0
 
+        # When the scheduled unmute is due, and how long this mute runs in
+        # total.  Reported to the API so the web UI can show a countdown
+        # instead of a dash.  Both are 0.0 for a manual mute, which has no
+        # end time until the user taps unmute.
+        self._unmute_at        = 0.0
+        self._mute_total       = 0.0
+
     # ── PUBLIC API ────────────────────────────────────────────────────────────
 
     @property
@@ -282,7 +289,9 @@ class MuteController:
             # Clamp to 0.5s minimum so the timer always fires cleanly
             remaining = max(0.5, duration - time_offset_secs - self.cfg.mute.safety_margin_seconds)
             self._do_mute_command(unmute_in=remaining)
-            self._muted = True
+            self._muted      = True
+            self._unmute_at  = now + remaining
+            self._mute_total = remaining
 
             self._unmute_timer = threading.Timer(
                 remaining, self._on_timer_fire, args=(ad_id,)
@@ -308,6 +317,8 @@ class MuteController:
             self._muted           = False
             self._current_ad_id   = None
             self._current_ad_name = ""
+            self._unmute_at       = 0.0
+            self._mute_total      = 0.0
             return ad_id, ad_name, duration
 
     def manual_toggle(self) -> bool:
@@ -320,6 +331,10 @@ class MuteController:
             else:
                 self._do_mute_command()
                 self._muted = True
+            # A manual mute has no scheduled end, and a manual unmute
+            # cancels whatever was scheduled.
+            self._unmute_at  = 0.0
+            self._mute_total = 0.0
             return self._muted
 
     def get_status(self) -> dict:
@@ -330,6 +345,9 @@ class MuteController:
                 "current_ad_id":   self._current_ad_id,
                 "current_ad_name": self._current_ad_name,
                 "mute_start":      self._mute_start if self._muted else None,
+                # For the UI countdown; None when nothing is scheduled
+                "unmute_at":       self._unmute_at  or None,
+                "mute_total_seconds": round(self._mute_total, 1) or None,
             }
 
     # ── INTERNAL ──────────────────────────────────────────────────────────────
@@ -348,6 +366,8 @@ class MuteController:
             snap_name   = self._current_ad_name
             self._current_ad_id   = None
             self._current_ad_name = ""
+            self._unmute_at       = 0.0
+            self._mute_total      = 0.0
             self._log_mute_event(ad_id, snap_name, actual,
                                  was_false_positive=False)
 

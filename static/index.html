@@ -1504,6 +1504,53 @@ input[type=range]{
   color:var(--lime);
 }
 
+.skip-wrap {
+    margin: 14px 0 6px;
+    display: flex;
+    justify-content: center;
+  }
+  .skip-btn {
+    width: 100%;
+    padding: 16px 20px;
+    border: 1px solid rgba(255, 59, 48, 0.85);
+    border-radius: 14px;
+    background: var(--red, #FF3B30);
+    color: #FFFFFF;
+    font-size: 16px;
+    font-weight: 900;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    cursor: pointer;
+    animation: skipPulse 1.5s ease-in-out infinite;
+    transition: transform 0.12s ease, opacity 0.15s ease;
+  }
+  .skip-btn:active {
+    transform: scale(0.97);
+  }
+  .skip-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+    animation: none;
+  }
+  @keyframes skipPulse {
+    0% {
+      box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.75);
+      transform: scale(1);
+    }
+    60% {
+      box-shadow: 0 0 0 14px rgba(255, 59, 48, 0);
+      transform: scale(1.015);
+    }
+    100% {
+      box-shadow: 0 0 0 0 rgba(255, 59, 48, 0);
+      transform: scale(1);
+    }
+  }
+
 </style>
 </head>
 <body x-data="admute()" x-init="init()" x-cloak>
@@ -1614,6 +1661,16 @@ input[type=range]{
           <span class="s-label"
                 x-text="!micActive ? 'Mic Off' : isMuted ? 'Muted' : 'Listening'"></span>
         </div>
+
+        <div class="skip-wrap" x-show="isMuted">
+        <button class="skip-btn" @click="skipAd()" :disabled="skipping">
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:20px;height:20px;">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                  d="M13 5l7 7-7 7M5 5l7 7-7 7"/>
+          </svg>
+          <span x-text="skipping ? 'Skipping…' : 'SKIP AD'"></span>
+        </button>
+      </div>
 
         <div x-show="isMuted">
           <div class="s-ad-name">
@@ -2440,7 +2497,22 @@ function admute(){
       try{await this.api('POST','/api/mute/toggle');await this.pollStatus();}
       catch(e){this.toast('Mute command failed','error');}
     },
-
+    async skipAd(){
+      if(this.skipping)return;
+      this.skipping=true;
+      try{
+        const r=await this.api('POST','/api/mute/skip');
+        if(r.ok){
+          this.toast('Skipped ad — unmuted','info');
+          await this.pollStatus();
+        }else{
+          this.toast(r.error||'Skip command failed','error');
+        }
+      }catch(e){
+        this.toast('Skip command failed','error');
+      }
+      this.skipping=false;
+    },
     async falsePositive(){
       try{
         const r=await this.api('POST','/api/mute/false-positive');

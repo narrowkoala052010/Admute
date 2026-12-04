@@ -27,6 +27,7 @@ GET    /api/config                        → current config values
 
 POST   /api/mute/toggle                   → manual mute/unmute
 POST   /api/mute/false-positive           → flag current mute as FP
+POST   /api/mute/skip                     → send CEC OK/Select and unmute
 
 POST   /api/mic/toggle                    → enable / disable microphone
 POST   /api/snr-test                      → run SNR placement test
@@ -36,6 +37,7 @@ POST   /api/record/stop                   → stop and save recording
 
 GET    /api/recordings                    → list all recordings
 GET    /api/recordings/summon?ids=1,2,3   → fetch specific recordings (Workbench)
+GET    /api/workbench/compare?ids=1,2     → async pairwise acoustic comparison (Workbench)
 GET    /api/recordings/{id}/audio         → stream WAV file
 PATCH  /api/recordings/{id}               → update metadata
 POST   /api/recordings/{id}/ingest        → fingerprint and commit to vault
@@ -49,7 +51,7 @@ POST   /api/ads/{id}/reactivate           → restore deactivated ad
 POST   /api/ads/{id}/deactivate           → deactivate ad (keep hashes)
 POST   /api/ads/{id}/purge                → permanently delete ad + hashes
 GET    /api/ads/{id}/audio                → stream source WAV for vault entry
-POST   /api/ads/link                      → manually set parent-child relationship
+POST   /api/ads/link                      → link & subordinate cutdown to master ad
 
 GET    /api/stats/summary                 → monthly stats + top-muted ads
 GET    /api/stats/mute-log                → paginated mute history
@@ -69,6 +71,7 @@ import sqlite3
 import asyncio
 import signal
 import signal_utils
+from collections import Counter
 from pathlib import Path
 
 import aiohttp
@@ -81,7 +84,7 @@ BASE = Path(__file__).parent.resolve()
 sys.path.insert(0, str(BASE))
 
 from config  import load_config
-from db      import get_conn, state_get, state_set, DB_PATH
+from db      import get_conn, state_get, state_set, DB_PATH, verify_schema
 from bus     import MUTE_CTRL, AUDIO_CTRL
 from console import setup_logging, _extra
 from fingerprint_worker import generate_hashes, _normalise_peak
@@ -127,10 +130,10 @@ def _verify_hmac(request_method: str, request_path: str,
             return False
 
         message = (timestamp_str + request_method +
-                   request_path + body.decode(errors="replace"))
+                   request_path + body.decode("utf-8", errors="replace"))
         expected = hmac.new(
-            secret.encode(),
-            message.encode(),
+            secret.encode("utf-8"),
+            message.encode("utf-8"),
             hashlib.sha256
         ).hexdigest()
 
@@ -218,22 +221,13 @@ async def _cmd_mute(command: dict) -> dict:
     return await loop.run_in_executor(None, _zmq_send, MUTE_CTRL, command)
 
 
-async def _cmd_audio(command: dict) -> dict:
+async def _cmd_audio(command: dict, timeout_ms: int = 5000) -> dict:
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, _zmq_send, AUDIO_CTRL, command)
+    return await loop.run_in_executor(None, _zmq_send, AUDIO_CTRL, command, timeout_ms)
 
 
 # ── HOW AN AD IS ADDRESSED ────────────────────────────────────────────────────
-# One identifier, everywhere: the recording number.  It is the id of the
-# recording the ad was made from — the same "#66" shown in the Recordings
-# tab and the Workbench.  Ads are named "Ad #66" at ingest, so the terminal
-# log and the mute log already say it; these helpers hand the same number
-# to the web UI so it can show "#66" as a tag rather than parsing names.
-#
-# rec_id is NULL only when the source recording has been deleted; the UI
-# then falls back to the stored name.
 
-# Use inside a SELECT where `a` is the joined ads row.
 _REC_ID = "(SELECT MIN(r.id) FROM recordings r WHERE r.ad_id = a.id) AS rec_id"
 
 
@@ -242,29 +236,13 @@ def ad_display_name(recording_id: int) -> str:
     return f"Ad #{recording_id}"
 
 
-# ── FINGERPRINT INGESTION ─────────────────────────────────────────────────────
+# ── FINGERPRINT INGESTION (FAST & LIGHTWEIGHT) ────────────────────────────────
 
 def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
     """
     Read a pending WAV recording, fingerprint it, and commit it to the vault.
-
-    Pipeline:
-      1. Load WAV → float32 numpy array.
-      2. Slice into overlapping windows using the same hop size as the
-         live sentinel so hashes are timeline-compatible.
-      3. Apply the shared 300 Hz–16 kHz bandpass (signal_utils) — identical
-         to what audio_capture.py and fingerprint_worker.py apply — then
-         normalise and generate hashes.
-      4. Anchor each hash's time_offset to the absolute timeline so hashes
-         from different windows align correctly during matching.
-      5. Run a quick variant pre-check against the vault.  If a confident
-         match is found the new ad is linked to the existing one as a child
-         (pending_link_ad_id).  The Workbench surfaces this as an
-         accept / reject prompt.
-      6. Commit the new ads row, all hashes, and update the recording status.
-
-    Returns {"ok": True, "ad_id": int, "suggested_parent": int|None}
-         or {"ok": False, "error": str}.
+    Keeps the pre-check lightweight (all_hashes[:250]) so ingestion never
+    blocks or hangs the Raspberry Pi.
     """
     with get_conn() as conn:
         row = conn.execute(
@@ -280,15 +258,11 @@ def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
             frames    = wf.readframes(wf.getnframes())
             framerate = wf.getframerate()
 
-        # The WAV was saved by audio_capture.py as int32 with a 25× gain
-        # already applied.  Divide by int32 max to recover [-1.0, 1.0] float.
         audio    = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2_147_483_647.0
         duration = len(audio) / framerate
     except Exception as e:
         return {"ok": False, "error": f"WAV read error: {e}"}
 
-    # Build the shared bandpass — same coefficients used by audio_capture.py
-    # and fingerprint_worker.py so the ingest path is fully symmetric.
     b, a = signal_utils.build_bandpass(300.0, 16000.0, cfg.audio.sample_rate)
 
     stft_hop       = int(cfg.fingerprint.nperseg * (1.0 - cfg.fingerprint.noverlap_ratio))
@@ -304,13 +278,10 @@ def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
     while start + window_samples <= len(audio):
         window = audio[start : start + window_samples].copy()
 
-        # Apply the shared bandpass once — no double-filtering.
         clean_window = signal_utils.apply_filter(window, b, a)
         normalised   = _normalise_peak(clean_window, cfg.audio.silence_threshold)
 
         if normalised is not None:
-            # Anchor local frame offsets to the absolute timeline so hashes
-            # from every window are comparable during match scoring.
             absolute_offset = start // stft_hop
             for h_val, local_frame in generate_hashes(
                 normalised, cfg.fingerprint, cfg.audio.sample_rate
@@ -322,10 +293,7 @@ def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
     if len(all_hashes) < 50:
         return {"ok": False, "error": "Signal too weak to generate fingerprint."}
 
-    # ── Variant pre-check (Workbench suggestion) ──────────────────────────────
-    # Score the first 250 hashes against the vault.  A confident hit means
-    # this recording is likely a variant of an existing ad; the Workbench
-    # will prompt the user to accept or reject the link.
+    # ── Variant pre-check (Fast 250-hash check) ───────────────────────────────
     query_map      = {int(h): int(off) for h, off in all_hashes[:250]}
     best_parent_id = None
 
@@ -343,8 +311,6 @@ def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
     try:
         with get_conn() as conn:
             svc  = row["streaming_service"] or "Unknown"
-            # Named by its recording number — the one identifier used by the
-            # Control screen, Recordings, Workbench, stats and the logs.
             name = ad_display_name(recording_id)
 
             conn.execute(
@@ -390,6 +356,180 @@ def _ingest_recording(recording_id: int, cfg, log: logging.Logger) -> dict:
         return {"ok": False, "error": f"DB error: {e}"}
 
 
+# ── TARGETED WORKBENCH COMPARISON & LINKING (ASYNC EXECUTOR) ─────────────────
+
+def _compare_recordings_sync(rec_ids: list[int], cfg) -> list[dict]:
+    """
+    Compare only the specific recording IDs summoned in the Workbench.
+    Runs in a background thread executor (~30ms for 2 ads) so it never blocks
+    the main event loop or scans the entire vault.
+    """
+    if len(rec_ids) < 2:
+        return []
+
+    stft_hop     = int(cfg.fingerprint.nperseg * (1.0 - cfg.fingerprint.noverlap_ratio))
+    frames_per_s = cfg.audio.sample_rate / float(stft_hop)
+
+    with get_conn() as conn:
+        placeholders = ",".join("?" * len(rec_ids))
+        rows = conn.execute(
+            f"""SELECT r.id AS rec_id, r.ad_id, r.duration_seconds AS rec_dur,
+                       r.streaming_service, r.category, r.notes,
+                       a.name AS ad_name, a.duration_seconds AS ad_dur,
+                       a.is_active, a.parent_ad_id
+                FROM   recordings r
+                LEFT JOIN ads a ON r.ad_id = a.id
+                WHERE  r.id IN ({placeholders})
+                ORDER BY r.id ASC""",
+            rec_ids
+        ).fetchall()
+
+        ingested = [dict(r) for r in rows if r["ad_id"] is not None]
+        if len(ingested) < 2:
+            return []
+
+        ad_hashes = {}
+        for item in ingested:
+            aid = item["ad_id"]
+            h_rows = conn.execute(
+                "SELECT hash_value, MIN(time_offset) AS off "
+                "FROM hashes WHERE ad_id = ? GROUP BY hash_value",
+                (aid,)
+            ).fetchall()
+            ad_hashes[aid] = {r["hash_value"]: r["off"] for r in h_rows}
+
+    comparisons = []
+    for i in range(len(ingested)):
+        for j in range(i + 1, len(ingested)):
+            r1, r2 = ingested[i], ingested[j]
+            d1 = r1["ad_dur"] or r1["rec_dur"] or 0.0
+            d2 = r2["ad_dur"] or r2["rec_dur"] or 0.0
+
+            # Always assign the longer ad as Master (e.g., 30s) and shorter as Cutdown (e.g., 15s)
+            if d1 >= d2:
+                master, child = r1, r2
+            else:
+                master, child = r2, r1
+
+            h_master = ad_hashes.get(master["ad_id"], {})
+            h_child  = ad_hashes.get(child["ad_id"], {})
+
+            deltas = [
+                h_master[h] - off_c
+                for h, off_c in h_child.items()
+                if h in h_master
+            ]
+            shared_count = len(deltas)
+            if shared_count > 0:
+                c = Counter(deltas)
+                peak_delta, peak_score = c.most_common(1)[0]
+                jitter_score   = c[peak_delta] + c[peak_delta - 1] + c[peak_delta + 1]
+                offset_seconds = round(peak_delta / frames_per_s, 1)
+            else:
+                peak_score     = 0
+                jitter_score   = 0
+                offset_seconds = 0.0
+
+            already_linked = (
+                child["parent_ad_id"] == master["ad_id"]
+                and not bool(child["is_active"])
+            )
+
+            comparisons.append({
+                "master_rec_id":   master["rec_id"],
+                "master_ad_id":    master["ad_id"],
+                "master_duration": round(master["ad_dur"] or master["rec_dur"] or 0.0, 2),
+                "master_notes":    master["notes"],
+                "child_rec_id":    child["rec_id"],
+                "child_ad_id":     child["ad_id"],
+                "child_duration":  round(child["ad_dur"] or child["rec_dur"] or 0.0, 2),
+                "child_notes":     child["notes"],
+                "shared_hashes":   shared_count,
+                "peak_score":      peak_score,
+                "jitter_score":    jitter_score,
+                "offset_seconds":  offset_seconds,
+                "is_match":        jitter_score >= 15,
+                "already_linked":  already_linked,
+            })
+
+    return comparisons
+
+
+def _link_and_subordinate_sync(child_rec_id: int, parent_rec_id: int) -> dict:
+    """
+    Link two recordings in the Workbench:
+    Promotes the longer ad (e.g., 30s master) to is_active=1, parent_ad_id=NULL,
+    and subordinates the shorter ad (e.g., 15s cutdown) to is_active=0,
+    parent_ad_id=master_ad_id so the 15s and 30s versions never conflict.
+    """
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT r.id AS rec_id, r.ad_id,
+                      COALESCE(a.duration_seconds, r.duration_seconds, 0) AS dur
+               FROM recordings r
+               LEFT JOIN ads a ON r.ad_id = a.id
+               WHERE r.id IN (?, ?)""",
+            (child_rec_id, parent_rec_id)
+        ).fetchall()
+
+        if len(rows) < 2:
+            return {"ok": False, "error": "Both recordings must exist"}
+
+        r0, r1 = rows[0], rows[1]
+        if not r0["ad_id"] or not r1["ad_id"]:
+            return {"ok": False, "error": "Both recordings must be ingested first"}
+
+        if r0["dur"] >= r1["dur"]:
+            master, child = r0, r1
+        else:
+            master, child = r1, r0
+
+        conn.execute(
+            "UPDATE ads SET is_active = 1, parent_ad_id = NULL WHERE id = ?",
+            (master["ad_id"],)
+        )
+        conn.execute(
+            "UPDATE ads SET is_active = 0, parent_ad_id = ? WHERE id = ?",
+            (master["ad_id"], child["ad_id"])
+        )
+        conn.execute(
+            "UPDATE recordings SET pending_link_ad_id = ?, status = 'ingested' WHERE id = ?",
+            (master["ad_id"], child["rec_id"])
+        )
+        conn.commit()
+
+        return {
+            "ok":            True,
+            "master_rec_id": master["rec_id"],
+            "master_ad_id":  master["ad_id"],
+            "child_rec_id":  child["rec_id"],
+            "child_ad_id":   child["ad_id"],
+            "message": (
+                f"Linked #{child['rec_id']} ({child['dur']:.1f}s) under "
+                f"Master #{master['rec_id']} ({master['dur']:.1f}s)"
+            ),
+        }
+
+def _delete_recording_sync(rec_id: int) -> dict:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM recordings WHERE id=?", (rec_id,)
+        ).fetchone()
+        if not row:
+            return {"ok": False, "error": "Not found"}
+
+        fp = Path(row["file_path"])
+        if fp.exists():
+            fp.unlink()
+
+        if row["ad_id"]:
+            conn.execute("DELETE FROM hashes WHERE ad_id=?",  (row["ad_id"],))
+            conn.execute("DELETE FROM ads    WHERE id=?",     (row["ad_id"],))
+        conn.execute("DELETE FROM recordings WHERE id=?", (rec_id,))
+        conn.commit()
+    return {"ok": True}
+
+
 # ── ROUTE HANDLERS ────────────────────────────────────────────────────────────
 
 async def health(request: web.Request) -> web.Response:
@@ -427,28 +567,26 @@ async def get_status(request: web.Request) -> web.Response:
                 category = row["category"]
                 service  = row["streaming_service"]
 
-    # How long the mute has left to run, so the countdown bar can move.
     unmute_at = mute_status.get("unmute_at")
     seconds_remaining = (
         max(0, round(unmute_at - time.time())) if unmute_at else None
     )
 
     return web.json_response({
-        "is_muted":        mute_status.get("is_muted",        False),
-        "current_ad_name": mute_status.get("current_ad_name"),
-        "current_ad_id":   current_ad_id,
-        # The one identifier — "#66" — plus what little else is known
-        "current_rec_id":   rec_id,
-        "current_category": category,
-        "current_service":  service,
-        "seconds_remaining": seconds_remaining,
+        "is_muted":           mute_status.get("is_muted", False),
+        "current_ad_name":    mute_status.get("current_ad_name"),
+        "current_ad_id":      current_ad_id,
+        "current_rec_id":     rec_id,
+        "current_category":   category,
+        "current_service":    service,
+        "seconds_remaining":  seconds_remaining,
         "mute_total_seconds": mute_status.get("mute_total_seconds"),
-        "mic_active":      mic_active,
-        "mute_backend":    backend,
-        "vault_size":      vault_size,
-        "snr_db":          float(last_snr) if last_snr  else None,
-        "snr_class":       last_class,
-        "uptime":          round(time.time() - request.app["start_time"], 1),
+        "mic_active":         mic_active,
+        "mute_backend":       backend,
+        "vault_size":         vault_size,
+        "snr_db":             float(last_snr) if last_snr else None,
+        "snr_class":          last_class,
+        "uptime":             round(time.time() - request.app["start_time"], 1),
     })
 
 
@@ -489,6 +627,11 @@ async def false_positive(request: web.Request) -> web.Response:
     return web.json_response(result)
 
 
+async def skip_ad(request: web.Request) -> web.Response:
+    result = await _cmd_mute({"cmd": "skip"})
+    return web.json_response(result)
+
+
 async def mic_toggle(request: web.Request) -> web.Response:
     result = await _cmd_audio({"cmd": "mic_toggle"})
     if result.get("ok"):
@@ -497,8 +640,12 @@ async def mic_toggle(request: web.Request) -> web.Response:
 
 
 async def snr_test(request: web.Request) -> web.Response:
-    result = await _cmd_audio({"cmd": "snr_test"})
-    log    = request.app["log"]
+    # Use 10-second timeout so 3s sampling never collides with buffer delivery
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(
+        None, _zmq_send, AUDIO_CTRL, {"cmd": "snr_test"}, 10000
+    )
+    log = request.app["log"]
 
     if not result.get("ok"):
         log.error("SNR test failed: %s", result, extra=_extra(PROC))
@@ -616,11 +763,36 @@ async def summon_recordings(request: web.Request) -> web.Response:
     return web.json_response([dict(r) for r in rows])
 
 
+async def workbench_compare(request: web.Request) -> web.Response:
+    """
+    Asynchronously compare the acoustic hashes of 2+ summoned recordings
+    in a background thread executor.
+    """
+    id_str = request.rel_url.query.get("ids", "")
+    if not id_str:
+        return web.json_response([])
+
+    try:
+        ids = [int(x.strip()) for x in id_str.split(",") if x.strip().isdigit()]
+    except ValueError:
+        return web.json_response({"error": "Invalid ID format"}, status=400)
+
+    if len(ids) < 2:
+        return web.json_response([])
+
+    cfg  = request.app["cfg"]
+    loop = asyncio.get_event_loop()
+    comparisons = await loop.run_in_executor(
+        None, _compare_recordings_sync, ids, cfg
+    )
+    return web.json_response(comparisons)
+
+
 async def manual_link(request: web.Request) -> web.Response:
     """
-    Manually establish a parent-child relationship between two vault entries.
-    Used by the Workbench when the user wants to link a recording to an
-    existing ad without going through the automatic variant suggestion flow.
+    Asynchronously link two recordings from the Workbench:
+    Promotes the longer recording (30s master) to active and subordinates
+    the shorter recording (15s cutdown) so they never conflict.
     """
     data      = await _json(request)
     child_id  = data.get("child_id")
@@ -631,23 +803,19 @@ async def manual_link(request: web.Request) -> web.Response:
             {"error": "Missing child_id or parent_id"}, status=400
         )
 
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE recordings SET pending_link_ad_id=?, status='ingested' "
-            "WHERE id=?",
-            (parent_id, child_id)
-        )
-        conn.execute(
-            "UPDATE ads SET parent_ad_id=?, is_active=1 "
-            "WHERE id = (SELECT ad_id FROM recordings WHERE id=?)",
-            (parent_id, child_id)
-        )
-        conn.commit()
+    loop   = asyncio.get_event_loop()
+    result = await loop.run_in_executor(
+        None, _link_and_subordinate_sync, int(child_id), int(parent_id)
+    )
+    if not result.get("ok"):
+        return web.json_response(result, status=400)
 
-    return web.json_response({
-        "ok":      True,
-        "message": f"Linked #{child_id} as child of #{parent_id}",
-    })
+    request.app["log"].info(
+        "Workbench linked rec #%s under master rec #%s",
+        result["child_rec_id"], result["master_rec_id"],
+        extra=_extra(PROC)
+    )
+    return web.json_response(result)
 
 
 async def get_recording_audio(request: web.Request) -> web.Response:
@@ -664,6 +832,7 @@ async def get_recording_audio(request: web.Request) -> web.Response:
     return web.FileResponse(filepath, headers={
         "Content-Type":        "audio/wav",
         "Content-Disposition": f"inline; filename={filepath.name}",
+        "Cache-Control":       "no-store",
     })
 
 
@@ -678,6 +847,16 @@ async def update_recording(request: web.Request) -> web.Response:
     values     = list(updates.values()) + [rec_id]
     with get_conn() as conn:
         conn.execute(f"UPDATE recordings SET {set_clause} WHERE id=?", values)
+        ad_updates = {k: v for k, v in updates.items()
+                      if k in {"streaming_service", "category"}}
+        if ad_updates:
+            ad_clause = ", ".join(f"{k}=?" for k in ad_updates)
+            ad_vals   = list(ad_updates.values()) + [rec_id]
+            conn.execute(
+                f"UPDATE ads SET {ad_clause} "
+                f"WHERE id = (SELECT ad_id FROM recordings WHERE id=?)",
+                ad_vals
+            )
         conn.commit()
     return web.json_response({"ok": True})
 
@@ -727,25 +906,9 @@ async def review_reject(request: web.Request) -> web.Response:
 
 async def delete_recording(request: web.Request) -> web.Response:
     rec_id = int(request.match_info["id"])
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM recordings WHERE id=?", (rec_id,)
-        ).fetchone()
-    if not row:
-        return web.json_response({"error": "Not found"}, status=404)
-
-    fp = Path(row["file_path"])
-    if fp.exists():
-        fp.unlink()
-
-    with get_conn() as conn:
-        if row["ad_id"]:
-            conn.execute("DELETE FROM hashes WHERE ad_id=?",  (row["ad_id"],))
-            conn.execute("DELETE FROM ads    WHERE id=?",     (row["ad_id"],))
-        conn.execute("DELETE FROM recordings WHERE id=?", (rec_id,))
-        conn.commit()
-
-    return web.json_response({"ok": True})
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(None, _delete_recording_sync, rec_id)
+    return web.json_response(result, status=200 if result["ok"] else 404)
 
 
 # ── Vault ─────────────────────────────────────────────────────────────────────
@@ -889,9 +1052,6 @@ async def stats_summary(request: web.Request) -> web.Response:
         vault_size = conn.execute(
             "SELECT COUNT(*) FROM ads WHERE is_active=1"
         ).fetchone()[0]
-        # Grouped by ad, not by name — renaming an ad no longer splits it
-        # into two rows.  Ads whose source recording was purged (ad_id NULL)
-        # still group by the name stored at mute time.
         top_ads = conn.execute(
             f"""SELECT t.ad_id, t.ad_name_snapshot, t.cnt,
                        {_REC_ID},
@@ -1006,10 +1166,10 @@ async def serve_index(request: web.Request) -> web.Response:
 
 _ALL_ROUTES = [
     "/api/health", "/api/status", "/api/config",
-    "/api/mute/toggle", "/api/mute/false-positive",
+    "/api/mute/toggle", "/api/mute/false-positive", "/api/mute/skip",
     "/api/mic/toggle", "/api/snr-test",
     "/api/record/start", "/api/record/stop",
-    "/api/recordings", "/api/recordings/summon",
+    "/api/recordings", "/api/recordings/summon", "/api/workbench/compare",
     "/api/recordings/{id}", "/api/recordings/{id}/audio",
     "/api/recordings/{id}/ingest",
     "/api/recordings/{id}/link/accept",
@@ -1043,6 +1203,7 @@ def create_app(cfg, log: logging.Logger, secret: str) -> web.Application:
 
     app.router.add_post  ("/api/mute/toggle",                   mute_toggle)
     app.router.add_post  ("/api/mute/false-positive",           false_positive)
+    app.router.add_post  ("/api/mute/skip",                     skip_ad)
 
     app.router.add_post  ("/api/mic/toggle",                    mic_toggle)
     app.router.add_post  ("/api/snr-test",                      snr_test)
@@ -1052,6 +1213,7 @@ def create_app(cfg, log: logging.Logger, secret: str) -> web.Application:
 
     app.router.add_get   ("/api/recordings",                    list_recordings)
     app.router.add_get   ("/api/recordings/summon",             summon_recordings)
+    app.router.add_get   ("/api/workbench/compare",             workbench_compare)
     app.router.add_get   ("/api/recordings/{id}/audio",         get_recording_audio)
     app.router.add_route ("PATCH",  "/api/recordings/{id}",     update_recording)
     app.router.add_post  ("/api/recordings/{id}/ingest",        ingest_recording)
@@ -1086,6 +1248,7 @@ def create_app(cfg, log: logging.Logger, secret: str) -> web.Application:
 def run(log_level: str = "INFO", log_dir: str = "logs") -> None:
     cfg    = load_config()
     log    = setup_logging(PROC, log_level, log_dir)
+    verify_schema()
     secret = _get_or_create_secret()
     app    = create_app(cfg, log, secret)
     log.info("Starting on port %d", cfg.api.port, extra=_extra(PROC))

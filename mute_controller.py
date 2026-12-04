@@ -288,6 +288,8 @@ class MuteController:
             # Remaining time = how much of the ad is left to play
             # Clamp to 0.5s minimum so the timer always fires cleanly
             remaining = max(0.5, duration - time_offset_secs - self.cfg.mute.safety_margin_seconds)
+            if remaining <5.0:
+                return
             self._do_mute_command(unmute_in=remaining)
             self._muted      = True
             self._unmute_at  = now + remaining

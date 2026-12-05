@@ -815,6 +815,22 @@ body{
   flex-shrink:0;
   overflow:hidden;
 }
+/* Lazy waveform states — set by drawWave() via data-wave.
+   Until a card is opened, show a faint centre line instead of a blank box. */
+.rec-waveform:not([data-wave="done"]){
+  background-image:linear-gradient(rgba(204,255,0,.16),rgba(204,255,0,.16));
+  background-size:100% 1px;
+  background-position:center;
+  background-repeat:no-repeat;
+}
+.rec-waveform[data-wave="loading"]{animation:wvPulse 1.1s ease-in-out infinite;}
+.rec-waveform[data-wave="done"]{animation:wvIn .25s ease-out;}
+@keyframes wvPulse{0%,100%{opacity:.5}50%{opacity:1}}
+@keyframes wvIn{from{opacity:.35}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){
+  .rec-waveform[data-wave="loading"],
+  .rec-waveform[data-wave="done"]{animation:none;}
+}
 
 .rec-info{flex:1;min-width:0;}
 
@@ -1743,7 +1759,7 @@ input[type=range]{
                <span x-show="rec.category && rec.category !== 'Uncategorized'" x-text="' | ' + rec.category"></span>
             </div>
             
-            <audio controls :src="apiUrl('/api/recordings/'+rec.id+'/audio')" style="margin-top:0;margin-bottom:14px;height:36px;width:100%;"></audio>
+            <audio controls preload="none" :src="apiUrl('/api/recordings/'+rec.id+'/audio')" style="margin-top:0;margin-bottom:14px;height:36px;width:100%;"></audio>
             
           </div>
         </div>
@@ -1791,7 +1807,7 @@ input[type=range]{
           </div>
 
           <div class="rec-body" x-show="expandedRec === rec.id" x-transition>
-            <audio controls :src="apiUrl('/api/recordings/'+rec.id+'/audio')"></audio>
+            <audio controls preload="none" :src="expandedRec === rec.id ? apiUrl('/api/recordings/'+rec.id+'/audio') : null"></audio>
 
             <div class="form-group">
               <label class="form-label">Streaming Service</label>
@@ -2202,29 +2218,84 @@ async function hmacSign(secret,method,path,body=''){
   return `HMAC ${ts}.${hmacSha256(secret,msg)}`;
 }
 
-/* ── Waveform renderer ── */
+/* ── Waveform renderer ──
+   Called only when a recording card is opened (see toggleRec).
+   Reads min/max peaks straight from the WAV bytes — the recorder always
+   writes PCM — and falls back to decodeAudioData for any other format.
+   canvas.dataset.wave: 'loading' | 'done' (absent = not drawn / retry ok). */
+function wavPeaks(buf,cols){
+  try{
+    const dv=new DataView(buf);
+    if(buf.byteLength<44||dv.getUint32(0)!==0x52494646||dv.getUint32(8)!==0x57415645)return null;
+    let pos=12,fmt=null,dataOff=-1,dataLen=0;
+    while(pos+8<=buf.byteLength){
+      const id=dv.getUint32(pos),size=dv.getUint32(pos+4,true);
+      if(id===0x666d7420){
+        fmt={tag:dv.getUint16(pos+8,true),ch:dv.getUint16(pos+10,true),bits:dv.getUint16(pos+22,true)};
+      }else if(id===0x64617461){
+        dataOff=pos+8;
+        dataLen=Math.min(size,buf.byteLength-dataOff);
+        break;
+      }
+      pos+=8+size+(size&1);
+    }
+    if(!fmt||dataOff<0||fmt.ch<1)return null;
+    if(!(fmt.tag===1||fmt.tag===0xFFFE))return null;
+    if(fmt.bits!==32&&fmt.bits!==16)return null;
+    const bytes=fmt.bits/8,ch=fmt.ch;
+    const frames=Math.floor(dataLen/(bytes*ch));
+    if(frames<cols)return null;
+    const scale=fmt.bits===32?2147483648:32768;
+    const read=fmt.bits===32
+      ?(i)=>dv.getInt32(dataOff+i*bytes*ch,true)
+      :(i)=>dv.getInt16(dataOff+i*bytes*ch,true);
+    const mn=new Float32Array(cols),mx=new Float32Array(cols);
+    for(let c=0;c<cols;c++){
+      const a=Math.floor(c*frames/cols),b=Math.floor((c+1)*frames/cols);
+      let lo=Infinity,hi=-Infinity;
+      for(let i=a;i<b;i++){const v=read(i);if(v<lo)lo=v;if(v>hi)hi=v;}
+      mn[c]=lo/scale;mx[c]=hi/scale;
+    }
+    return {mn,mx};
+  }catch(e){return null;}
+}
+
+async function decodePeaks(buf,cols){
+  const ctx2=new(window.AudioContext||window.webkitAudioContext)();
+  try{
+    const dec=await ctx2.decodeAudioData(buf);
+    const d=dec.getChannelData(0);
+    const step=Math.ceil(d.length/cols);
+    const mn=new Float32Array(cols),mx=new Float32Array(cols);
+    for(let i=0;i<cols;i++){
+      let lo=1,hi=-1;
+      for(let j=0;j<step;j++){const v=d[i*step+j]||0;if(v<lo)lo=v;if(v>hi)hi=v;}
+      mn[i]=lo;mx[i]=hi;
+    }
+    return {mn,mx};
+  }finally{ctx2.close();}
+}
+
 async function drawWave(canvas,url){
+  const st=canvas.dataset.wave;
+  if(st==='loading'||st==='done')return;
+  canvas.dataset.wave='loading';
   try{
     const r=await fetch(url);
-    if(!r.ok)return;
+    if(!r.ok){delete canvas.dataset.wave;return;}
     const buf=await r.arrayBuffer();
-    const ctx2=new(window.AudioContext||window.webkitAudioContext)();
-    const dec=await ctx2.decodeAudioData(buf);
-    ctx2.close();
-    const d=dec.getChannelData(0);
-    const step=Math.ceil(d.length/canvas.width);
-    const ctx=canvas.getContext('2d');
     const W=canvas.width,H=canvas.height,mid=H/2;
+    const pk=wavPeaks(buf,W)||await decodePeaks(buf,W);
+    const ctx=canvas.getContext('2d');
     ctx.clearRect(0,0,W,H);
     for(let i=0;i<W;i++){
-      let mn=1,mx=-1;
-      for(let j=0;j<step;j++){const v=d[i*step+j]||0;if(v<mn)mn=v;if(v>mx)mx=v;}
-      const yl=mid+mn*mid*.85,yh=mid+mx*mid*.85;
+      const yl=mid+pk.mn[i]*mid*.85,yh=mid+pk.mx[i]*mid*.85;
       ctx.strokeStyle='rgba(204,255,0,0.5)';
       ctx.lineWidth=1;
       ctx.beginPath();ctx.moveTo(i,yl);ctx.lineTo(i,yh);ctx.stroke();
     }
-  }catch(e){}
+    canvas.dataset.wave='done';
+  }catch(e){delete canvas.dataset.wave;}
 }
 
 /* ── Alpine app ── */
@@ -2508,18 +2579,18 @@ function admute(){
       try{
         const d=await this.api('GET','/api/recordings');
         this.recordings=d;
-        this.$nextTick(()=>d.forEach(r=>{
-          if(r.status !== 'pending_review' || !r.pending_link_ad_id){
-            const c=document.getElementById('wv-'+r.id);
-            if(c)drawWave(c,this.apiUrl('/api/recordings/'+r.id+'/audio'));
-          }
-        }));
       }catch(e){this.toast('Could not load recordings','error');}
     },
 
     toggleRec(id){
       this.expandedRec=this.expandedRec===id?null:id;
       this.deleteConfirmId=null;
+      if(this.expandedRec===id){
+        this.$nextTick(()=>{
+          const c=document.getElementById('wv-'+id);
+          if(c)drawWave(c,this.apiUrl('/api/recordings/'+id+'/audio'));
+        });
+      }
     },
 
     async saveMetadata(rec){

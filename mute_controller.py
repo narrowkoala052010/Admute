@@ -204,14 +204,12 @@ def _cec_set_mute(lib, log, target_muted: bool) -> bool:
         return False
 
 
-def _cec_send_select(lib, log) -> bool:
+def _cec_send_ok(lib, log) -> bool:
     """
-    Send a CEC Select / OK keypress immediately to the TV.
+    Send a CEC Select / OK keypress directly to the TV.
 
     Sends USER_CONTROL_PRESSED (0x44) with Select code 0x00,
     followed by USER_CONTROL_RELEASE (0x45) — per CEC spec 1.4.
-
-    Returns True if keypress was sent, False on error.
     """
     try:
         tv = lib.Device(lib.CECDEVICE_TV)
@@ -219,10 +217,7 @@ def _cec_send_select(lib, log) -> bool:
         tv.transmit(lib.CEC_OPCODE_USER_CONTROL_RELEASE)
         return True
     except Exception as exc:
-        log.error(
-            "CEC: select/OK keypress error: %s", exc,
-            extra=_extra(PROC)
-        )
+        log.error("CEC: OK keypress error: %s", exc, extra=_extra(PROC))
         return False
 
 
@@ -248,7 +243,6 @@ class MuteController:
         self._mute_start       = 0.0
         self._unmute_timer: Optional[threading.Timer] = None
         self._last_match_ts    = 0.0
-        self._current_score: Optional[int] = None
 
         # When the scheduled unmute is due, and how long this mute runs in
         # total.  Reported to the API so the web UI can show a countdown
@@ -295,17 +289,6 @@ class MuteController:
             if now - self._last_match_ts < self.cfg.mute.debounce_ms / 1000.0:
                 return
 
-            # Remaining time = how much of the ad is left to play
-            # Clamp to 0.5s minimum so the timer always fires cleanly
-            remaining = max(0.5, duration - time_offset_secs - self.cfg.mute.safety_margin_seconds)
-            
-            # ── PHANTOM TAIL-END GUARD ──────────────────────────────────────
-            # Ignore late matches where less than 3 seconds of the ad remain,
-            # preventing useless micro-mutes triggered by late audio bleeding.
-            if remaining < 3.0:
-                return
-            # ───────────────────────────────────────────────────────────────
-
             if self._muted and self._current_ad_id == ad_id:
                 return  # same ad still playing — no action
 
@@ -317,9 +300,13 @@ class MuteController:
             self._last_match_ts   = now
             self._current_ad_id   = ad_id
             self._current_ad_name = ad_name
-            self._current_score   = score
             self._mute_start      = now
 
+            # Remaining time = how much of the ad is left to play
+            # Clamp to 0.5s minimum so the timer always fires cleanly
+            remaining = max(0.5, duration - time_offset_secs - self.cfg.mute.safety_margin_seconds)
+            if remaining <5.0:
+                return
             self._do_mute_command(unmute_in=remaining)
             self._muted      = True
             self._unmute_at  = now + remaining
@@ -335,17 +322,15 @@ class MuteController:
     def on_false_positive(self) -> tuple:
         """
         Called when the user hits the false positive button.
-        Returns (ad_id, ad_name, actual_duration_seconds, mute_start_ts, score_snap) for logging.
+        Returns (ad_id, ad_name, actual_duration_seconds) for logging.
         """
         with self._lock:
             if not self._muted:
-                return None, "", 0.0, 0.0, None
+                return None, "", 0.0
             self._cancel_timer()
-            ad_id         = self._current_ad_id
-            ad_name       = self._current_ad_name
-            mute_start_ts = self._mute_start
-            score_snap    = self._current_score
-            duration      = time.time() - mute_start_ts
+            ad_id    = self._current_ad_id
+            ad_name  = self._current_ad_name
+            duration = time.time() - self._mute_start
             self.log.info(fmt_false_positive(ad_name), extra=_extra(PROC))
             self._do_unmute_command(reason="false positive")
             self._muted           = False
@@ -353,8 +338,7 @@ class MuteController:
             self._current_ad_name = ""
             self._unmute_at       = 0.0
             self._mute_total      = 0.0
-            self._current_score   = None
-            return ad_id, ad_name, duration, mute_start_ts, score_snap
+            return ad_id, ad_name, duration
 
     def manual_toggle(self) -> bool:
         """Manual mute/unmute from the UI. Returns new muted state."""
@@ -368,80 +352,34 @@ class MuteController:
                 self._muted = True
             # A manual mute has no scheduled end, and a manual unmute
             # cancels whatever was scheduled.
-            self._unmute_at     = 0.0
-            self._mute_total    = 0.0
-            self._current_score = None
+            self._unmute_at  = 0.0
+            self._mute_total = 0.0
             return self._muted
 
-    def skip_ad(self) -> dict:
-        """
-        Send CEC Select/OK to click Skip on the TV, cancel any active
-        unmute timer, and unmute the TV cleanly.
-        Logs a partial valid mute (was_false_positive=0) if an ad was active.
-        """
+    def send_ok(self) -> bool:
+        """Send a single CEC OK / Select keypress to the TV without altering mute state."""
         with self._lock:
             if self._cec_lib is None:
                 self.log.error(
-                    "CEC: adapter not available — skip command skipped",
+                    "CEC: adapter not available — OK keypress skipped",
                     extra=_extra(PROC)
                 )
-                return {
-                    "ok": False,
-                    "error": "CEC adapter not available",
-                    "is_muted": self._muted,
-                }
-
-            select_sent = _cec_send_select(self._cec_lib, self.log)
-            if not select_sent:
-                return {
-                    "ok": False,
-                    "error": "CEC select keypress failed",
-                    "is_muted": self._muted,
-                }
-
-            self.log.info("Skip (CEC Select/OK) sent to TV", extra=_extra(PROC))
-
-            if self._muted:
-                self._cancel_timer()
-                ad_id         = self._current_ad_id
-                ad_name       = self._current_ad_name
-                mute_start_ts = self._mute_start
-                score_snap    = self._current_score
-                actual        = time.time() - mute_start_ts if mute_start_ts else 0.0
-
-                # Short delay so the TV registers OK/Skip before receiving Unmute
-                time.sleep(0.25)
-                self._do_unmute_command(reason="skip")
-
-                self._muted           = False
-                self._current_ad_id   = None
-                self._current_ad_name = ""
-                self._unmute_at       = 0.0
-                self._mute_total      = 0.0
-                self._current_score   = None
-
-                if ad_id is not None:
-                    self._log_mute_event(
-                        ad_id              = ad_id,
-                        ad_name            = ad_name,
-                        mute_start_ts      = mute_start_ts,
-                        actual_duration    = actual,
-                        was_false_positive = False,
-                        score              = score_snap,
-                    )
-
-            return {"ok": True, "is_muted": self._muted}
+                return False
+            sent = _cec_send_ok(self._cec_lib, self.log)
+            if sent:
+                self.log.info("OK (CEC Select) sent to TV", extra=_extra(PROC))
+            return sent
 
     def get_status(self) -> dict:
         """Return current state as a dict for the API."""
         with self._lock:
             return {
-                "is_muted":           self._muted,
-                "current_ad_id":      self._current_ad_id,
-                "current_ad_name":    self._current_ad_name,
-                "mute_start":         self._mute_start if self._muted else None,
+                "is_muted":        self._muted,
+                "current_ad_id":   self._current_ad_id,
+                "current_ad_name": self._current_ad_name,
+                "mute_start":      self._mute_start if self._muted else None,
                 # For the UI countdown; None when nothing is scheduled
-                "unmute_at":          self._unmute_at  or None,
+                "unmute_at":       self._unmute_at  or None,
                 "mute_total_seconds": round(self._mute_total, 1) or None,
             }
 
@@ -451,29 +389,20 @@ class MuteController:
         with self._lock:
             if not self._muted or self._current_ad_id != ad_id:
                 return  # state changed before timer fired
-            mute_start_ts = self._mute_start
-            actual        = time.time() - mute_start_ts
+            actual = time.time() - self._mute_start
             self.log.info(
                 fmt_unmute_sent(actual, self._current_ad_name),
                 extra=_extra(PROC)
             )
             self._do_unmute_command(reason="timer")
-            self._muted           = False
-            snap_name             = self._current_ad_name
-            score_snap            = self._current_score
+            self._muted = False
+            snap_name   = self._current_ad_name
             self._current_ad_id   = None
             self._current_ad_name = ""
             self._unmute_at       = 0.0
             self._mute_total      = 0.0
-            self._current_score   = None
-            self._log_mute_event(
-                ad_id              = ad_id,
-                ad_name            = snap_name,
-                mute_start_ts      = mute_start_ts,
-                actual_duration    = actual,
-                was_false_positive = False,
-                score              = score_snap,
-            )
+            self._log_mute_event(ad_id, snap_name, actual,
+                                 was_false_positive=False)
 
     def _cancel_timer(self) -> None:
         """Cancel any pending unmute timer. Call with _lock held."""
@@ -510,6 +439,11 @@ class MuteController:
     def _do_unmute_command(self, reason: str = "") -> None:
         """
         Send a CEC unmute command.
+
+        Queries the TV's real audio status first; only fires the keypress
+        if the TV is currently muted.  This is a fully independent function
+        — it does NOT call _do_mute_command — so mute and unmute can never
+        accidentally act as the same blind toggle.
         """
         if self._cec_lib is None:
             self.log.error(
@@ -526,19 +460,17 @@ class MuteController:
             )
 
     def _log_mute_event(self, ad_id: int, ad_name: str,
-                        mute_start_ts: float,
                         actual_duration: float,
-                        was_false_positive: bool,
-                        score: Optional[int] = None) -> None:
+                        was_false_positive: bool) -> None:
         try:
             with get_conn() as conn:
                 conn.execute(
                     """INSERT INTO mute_log
-                           (ad_id, ad_name_snapshot, muted_at, unmuted_at,
-                            duration_actual, mute_method, confidence_score, was_false_positive)
-                       VALUES (?, ?, datetime(?, 'unixepoch'), CURRENT_TIMESTAMP, ?, ?, ?, ?)""",
-                    (ad_id, ad_name, mute_start_ts, round(actual_duration, 2),
-                     "cec", score, 1 if was_false_positive else 0)
+                           (ad_id, ad_name_snapshot, unmuted_at,
+                            duration_actual, mute_method, was_false_positive)
+                       VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?, ?)""",
+                    (ad_id, ad_name, round(actual_duration, 2),
+                     "cec", 1 if was_false_positive else 0)
                 )
                 conn.commit()
         except sqlite3.Error as exc:
@@ -641,7 +573,7 @@ def _command_server(controller: MuteController, log) -> None:
     """
     ZMQ REP server handling commands from the LocalAPI.
     Runs in a daemon thread inside the MuteController process.
-    Commands: mute_toggle | false_positive | skip | status
+    Commands: mute_toggle | false_positive | ok | status
     """
     import zmq
 
@@ -663,17 +595,17 @@ def _command_server(controller: MuteController, log) -> None:
                 rep.send_string(json.dumps({"ok": True, "is_muted": new_state}))
 
             elif cmd == "false_positive":
-                ad_id, ad_name, duration, mute_start_ts, score = controller.on_false_positive()
+                ad_id, ad_name, duration = controller.on_false_positive()
                 if ad_id:
                     try:
                         with get_conn() as conn:
                             conn.execute(
                                 """INSERT INTO mute_log
-                                       (ad_id, ad_name_snapshot, muted_at, unmuted_at,
+                                       (ad_id, ad_name_snapshot, unmuted_at,
                                         duration_actual, mute_method,
-                                        confidence_score, was_false_positive)
-                                   VALUES (?, ?, datetime(?, 'unixepoch'), CURRENT_TIMESTAMP, ?, ?, ?, 1)""",
-                                (ad_id, ad_name, mute_start_ts, round(duration, 2), "cec", score)
+                                        was_false_positive)
+                                   VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?, 1)""",
+                                (ad_id, ad_name, round(duration, 2), "cec")
                             )
                             # Flag the ad for review — deactivate until confirmed
                             conn.execute(
@@ -690,9 +622,9 @@ def _command_server(controller: MuteController, log) -> None:
                     "ad_name": ad_name,
                 }))
 
-            elif cmd == "skip":
-                res = controller.skip_ad()
-                rep.send_string(json.dumps(res))
+            elif cmd == "ok":
+                sent = controller.send_ok()
+                rep.send_string(json.dumps({"ok": sent}))
 
             elif cmd == "status":
                 rep.send_string(json.dumps({"ok": True, **controller.get_status()}))

@@ -247,8 +247,60 @@ body{
 .status-row{
   display:flex;
   align-items:center;
-  gap:8px;
+  justify-content:space-between;
+  gap:10px;
   margin-bottom:8px;
+}
+
+.status-left{
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+
+.hero-mic{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  cursor:pointer;
+  color:var(--t1);
+  transition:opacity .2s;
+}
+.hero-mic svg{width:14px;height:14px;flex-shrink:0;}
+
+.toggle.toggle-sm{
+  width:38px;
+  height:22px;
+  border-radius:11px;
+}
+.toggle.toggle-sm::after{
+  width:16px;
+  height:16px;
+  top:3px;
+  left:3px;
+}
+.toggle.toggle-sm.on::after{
+  transform:translateX(16px);
+}
+
+.ctrl-tile.ok-pass{
+  border-color:rgba(204,255,0,.35);
+  color:var(--lime);
+  background:rgba(204,255,0,.06);
+}
+.ctrl-tile.ok-warn{
+  border-color:rgba(255,159,10,.35);
+  color:var(--amber);
+  background:rgba(255,159,10,.06);
+}
+.ctrl-tile.ok-fail{
+  border-color:rgba(255,59,48,.35);
+  color:var(--red);
+  background:var(--red-dim);
+}
+.ctrl-tile.sending{
+  opacity:.55;
+  pointer-events:none;
 }
 
 .s-dot{
@@ -1504,53 +1556,6 @@ input[type=range]{
   color:var(--lime);
 }
 
-.skip-wrap {
-    margin: 14px 0 6px;
-    display: flex;
-    justify-content: center;
-  }
-  .skip-btn {
-    width: 100%;
-    padding: 16px 20px;
-    border: 1px solid rgba(255, 59, 48, 0.85);
-    border-radius: 14px;
-    background: var(--red, #FF3B30);
-    color: #FFFFFF;
-    font-size: 16px;
-    font-weight: 900;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    cursor: pointer;
-    animation: skipPulse 1.5s ease-in-out infinite;
-    transition: transform 0.12s ease, opacity 0.15s ease;
-  }
-  .skip-btn:active {
-    transform: scale(0.97);
-  }
-  .skip-btn:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-    animation: none;
-  }
-  @keyframes skipPulse {
-    0% {
-      box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.75);
-      transform: scale(1);
-    }
-    60% {
-      box-shadow: 0 0 0 14px rgba(255, 59, 48, 0);
-      transform: scale(1.015);
-    }
-    100% {
-      box-shadow: 0 0 0 0 rgba(255, 59, 48, 0);
-      transform: scale(1);
-    }
-  }
-
 </style>
 </head>
 <body x-data="admute()" x-init="init()" x-cloak>
@@ -1657,20 +1662,18 @@ input[type=range]{
       <div class="status-hero"
            :class="!micActive ? 'mic-off' : isMuted ? 'muted' : 'listening'">
         <div class="status-row">
-          <div class="s-dot"></div>
-          <span class="s-label"
-                x-text="!micActive ? 'Mic Off' : isMuted ? 'Muted' : 'Listening'"></span>
+          <div class="status-left">
+            <div class="s-dot"></div>
+            <span class="s-label"
+                  x-text="!micActive ? 'Mic Off' : isMuted ? 'Muted' : 'Listening'"></span>
+          </div>
+          <div class="hero-mic" :class="micActive ? '' : 'dimmed'" @click="toggleMic()" role="button" aria-label="Toggle microphone">
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"/>
+            </svg>
+            <div class="toggle toggle-sm" :class="micActive ? 'on' : ''"></div>
+          </div>
         </div>
-
-        <div class="skip-wrap" x-show="isMuted">
-        <button class="skip-btn" @click="skipAd()" :disabled="skipping">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:20px;height:20px;">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                  d="M13 5l7 7-7 7M5 5l7 7-7 7"/>
-          </svg>
-          <span x-text="skipping ? 'Skipping…' : 'SKIP AD'"></span>
-        </button>
-      </div>
 
         <div x-show="isMuted">
           <div class="s-ad-name">
@@ -1729,15 +1732,14 @@ input[type=range]{
           <span x-text="isMuted ? 'Unmute' : 'Mute'"></span>
         </div>
 
-        <div class="ctrl-tile" style="position:relative;"
-             :class="micActive ? '' : 'dimmed'">
-          <div class="mic-label" style="gap:6px;">
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:18px;height:18px;">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"/>
-            </svg>
-            Mic
-          </div>
-          <div class="toggle" :class="micActive ? 'on' : ''" @click="toggleMic()"></div>
+        <div class="ctrl-tile"
+             :class="[snrClass ? 'ok-' + snrClass : '', sendingOk ? 'sending' : '']"
+             @click="sendOk()">
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <circle cx="12" cy="12" r="9" stroke-width="1.5"/>
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M10.25 9.25L15 12l-4.75 2.75V9.25z"/>
+          </svg>
+          <span>OK</span>
         </div>
 
         <div class="fp-tile" x-show="isMuted" x-transition @click="falsePositive()">
@@ -1800,7 +1802,7 @@ input[type=range]{
                <span x-show="rec.category && rec.category !== 'Uncategorized'" x-text="' | ' + rec.category"></span>
             </div>
             
-            <audio controls :src="apiUrl('/api/recordings/'+rec.id+'/audio')" style="margin-top:0;margin-bottom:14px;height:36px;width:100%;"></audio>
+            <audio controls preload="none" :src="apiUrl('/api/recordings/'+rec.id+'/audio')" style="margin-top:0;margin-bottom:14px;height:36px;width:100%;"></audio>
             
           </div>
         </div>
@@ -1848,7 +1850,9 @@ input[type=range]{
           </div>
 
           <div class="rec-body" x-show="expandedRec === rec.id" x-transition>
-            <audio controls :src="apiUrl('/api/recordings/'+rec.id+'/audio')"></audio>
+            <template x-if="expandedRec === rec.id">
+              <audio controls preload="none" :src="apiUrl('/api/recordings/'+rec.id+'/audio')"></audio>
+            </template>
 
             <div class="form-group">
               <label class="form-label">Streaming Service</label>
@@ -2259,15 +2263,17 @@ async function hmacSign(secret,method,path,body=''){
   return `HMAC ${ts}.${hmacSha256(secret,msg)}`;
 }
 
-/* ── Waveform renderer ── */
+/* ── Waveform renderer (lazy, single-fetch per card) ── */
 async function drawWave(canvas,url){
+  if(!canvas||canvas.dataset.waveState)return;
+  canvas.dataset.waveState='loading';
+  let ctx2=null;
   try{
     const r=await fetch(url);
-    if(!r.ok)return;
+    if(!r.ok){delete canvas.dataset.waveState;return;}
     const buf=await r.arrayBuffer();
-    const ctx2=new(window.AudioContext||window.webkitAudioContext)();
+    ctx2=new(window.AudioContext||window.webkitAudioContext)();
     const dec=await ctx2.decodeAudioData(buf);
-    ctx2.close();
     const d=dec.getChannelData(0);
     const step=Math.ceil(d.length/canvas.width);
     const ctx=canvas.getContext('2d');
@@ -2281,7 +2287,12 @@ async function drawWave(canvas,url){
       ctx.lineWidth=1;
       ctx.beginPath();ctx.moveTo(i,yl);ctx.lineTo(i,yh);ctx.stroke();
     }
-  }catch(e){}
+    canvas.dataset.waveState='done';
+  }catch(e){
+    delete canvas.dataset.waveState;
+  }finally{
+    if(ctx2)try{await ctx2.close();}catch(_){}
+  }
 }
 
 /* ── Alpine app ── */
@@ -2299,6 +2310,7 @@ function admute(){
     _authFailed:false,
 
     isMuted:false,
+    sendingOk:false,
     currentAdName:null,
     currentAdId:null,
     currentRecId:null,       // "#66" — the one way an ad is addressed
@@ -2497,22 +2509,19 @@ function admute(){
       try{await this.api('POST','/api/mute/toggle');await this.pollStatus();}
       catch(e){this.toast('Mute command failed','error');}
     },
-    async skipAd(){
-      if(this.skipping)return;
-      this.skipping=true;
+
+    async sendOk(){
+      if(this.sendingOk)return;
+      this.sendingOk=true;
       try{
-        const r=await this.api('POST','/api/mute/skip');
-        if(r.ok){
-          this.toast('Skipped ad — unmuted','info');
-          await this.pollStatus();
-        }else{
-          this.toast(r.error||'Skip command failed','error');
-        }
+        const r=await this.api('POST','/api/tv/ok');
+        if(!r.ok)this.toast(r.error||'OK command failed','error');
       }catch(e){
-        this.toast('Skip command failed','error');
+        this.toast('OK command failed','error');
       }
-      this.skipping=false;
+      this.sendingOk=false;
     },
+
     async falsePositive(){
       try{
         const r=await this.api('POST','/api/mute/false-positive');
@@ -2580,18 +2589,27 @@ function admute(){
       try{
         const d=await this.api('GET','/api/recordings');
         this.recordings=d;
-        this.$nextTick(()=>d.forEach(r=>{
-          if(r.status !== 'pending_review' || !r.pending_link_ad_id){
-            const c=document.getElementById('wv-'+r.id);
-            if(c)drawWave(c,this.apiUrl('/api/recordings/'+r.id+'/audio'));
-          }
-        }));
+        if(this.expandedRec){
+          const openId=this.expandedRec;
+          this.$nextTick(()=>{
+            const c=document.getElementById('wv-'+openId);
+            if(c && !c.dataset.waveState)drawWave(c,this.apiUrl('/api/recordings/'+openId+'/audio'));
+          });
+        }
       }catch(e){this.toast('Could not load recordings','error');}
     },
 
     toggleRec(id){
       this.expandedRec=this.expandedRec===id?null:id;
       this.deleteConfirmId=null;
+      if(this.expandedRec===id){
+        this.$nextTick(()=>{
+          const c=document.getElementById('wv-'+id);
+          if(c && !c.dataset.waveState){
+            drawWave(c,this.apiUrl('/api/recordings/'+id+'/audio'));
+          }
+        });
+      }
     },
 
     async saveMetadata(rec){
@@ -2614,12 +2632,14 @@ function admute(){
         const r=await this.api('POST',`/api/recordings/${rec.id}/ingest`);
         if(r.ok){
           this.vaultSize++;
+          rec.status='ingested';
+          rec.ad_id=r.ad_id;
+          rec.pending_link_ad_id=r.suggested_parent||null;
           if(r.suggested_parent){
             this.toast(`Saved as Ad #${r.rec_id} — looks like Ad #${r.suggested_parent}, check Review`,'info');
           }else{
             this.toast(`Saved as Ad #${r.rec_id} — ${r.hash_count} hashes · ${r.duration}s`,'success');
           }
-          this.loadRecordings();
         }else this.toast(r.error||'Ingest failed','error');
       }catch(e){this.toast('Ingest failed','error');}
       this.ingestingId=null;
@@ -2652,18 +2672,29 @@ function admute(){
     },
 
     async deleteRecording(rec){
+      if(this.deletingId===rec.id)return;
       this.deletingId=rec.id;
+      const idx=this.recordings.findIndex(x=>x.id===rec.id);
+      const hadAd=Boolean(rec.ad_id);
+      this.recordings=this.recordings.filter(x=>x.id!==rec.id);
+      this.deleteConfirmId=null;
+      this.expandedRec=null;
+      if(hadAd)this.vaultSize=Math.max(0,this.vaultSize-1);
       try{
         const r=await this.api('DELETE',`/api/recordings/${rec.id}`,{confirm:true});
         if(r.ok){
           const msg=r.purged?.ad?`Deleted — ${r.purged.hashes||0} hashes purged`:'Recording deleted';
           this.toast(msg,'success');
-          this.recordings=this.recordings.filter(x=>x.id!==rec.id);
-          this.deleteConfirmId=null;
-          this.expandedRec=null;
-          if(r.purged?.ad)this.vaultSize=Math.max(0,this.vaultSize-1);
-        }else this.toast(r.error||'Delete failed','error');
-      }catch(e){this.toast('Delete failed','error');}
+        }else{
+          if(idx!==-1)this.recordings.splice(idx,0,rec);
+          if(hadAd)this.vaultSize++;
+          this.toast(r.error||'Delete failed','error');
+        }
+      }catch(e){
+        if(idx!==-1)this.recordings.splice(idx,0,rec);
+        if(hadAd)this.vaultSize++;
+        this.toast('Delete failed','error');
+      }
       this.deletingId=null;
     },
 
